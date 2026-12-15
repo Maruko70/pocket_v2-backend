@@ -3,7 +3,6 @@
 namespace App\Jobs;
 
 use App\Models\Reservation;
-use App\Services\NotificationService;
 use Carbon\Carbon;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -15,10 +14,6 @@ class MarkNoShowReservationsJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    public function __construct(protected NotificationService $notificationService)
-    {
-    }
-
     public function handle(): void
     {
         $hours = config('reservations.auto_no_show_hours');
@@ -29,7 +24,8 @@ class MarkNoShowReservationsJob implements ShouldQueue
 
         $cutoff = Carbon::now('Africa/Khartoum')->subHours($hours);
 
-        $reservations = Reservation::with(['user', 'doctor', 'complex'])
+        // No message to the patient: the clinic may simply have forgotten to mark the visit as completed.
+        Reservation::query()
             ->where('status', 'confirmed')
             ->whereNull('ticket_number')
             ->where(function ($query) use ($cutoff) {
@@ -39,12 +35,6 @@ class MarkNoShowReservationsJob implements ShouldQueue
                             ->whereTime('time', '<=', $cutoff->toTimeString());
                     });
             })
-            ->get();
-
-        foreach ($reservations as $reservation) {
-            $previousStatus = $reservation->status;
-            $reservation->update(['status' => 'no_show']);
-            $this->notificationService->sendReservationStatusUpdate($reservation, $previousStatus);
-        }
+            ->update(['status' => 'no_show']);
     }
 }

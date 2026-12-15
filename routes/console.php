@@ -14,9 +14,9 @@ Schedule::call(function () {
 })->everyFiveMinutes()->timezone('Africa/Khartoum'); // opens and suspends doctors at 00:00; retries if a run is missed
 
 Schedule::call(function () {
-    MarkNoShowReservationsJob::dispatch();
+    MarkNoShowReservationsJob::dispatchSync(); // the server has no queue worker
 })->dailyAt('01:00')->timezone('Africa/Khartoum');
 
 Schedule::call(function () {
-    \App\Jobs\SendReservationRemindersJob::dispatch();
-})->hourly()->timezone('Africa/Khartoum');
+    \App\Jobs\SendReservationRemindersJob::dispatchSync();
+})->everyFiveMinutes()->timezone('Africa/Khartoum');
