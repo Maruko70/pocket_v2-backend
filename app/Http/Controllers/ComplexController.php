@@ -30,7 +30,7 @@ class ComplexController extends Controller
 
         $complexesQuery = Complex::active()->with([
             'doctors' => function ($q) {
-                $q->where('status', 'active')->with(['majors', 'reviews']);
+                $q->visible()->with(['majors', 'reviews']);
             },
             'majors',
             'chips',
@@ -67,7 +67,7 @@ class ComplexController extends Controller
         $complex = Complex::active()
             ->with([
                 'doctors' => function ($query) use ($complexId) {
-                    $query->where('status', 'active')
+                    $query->visible()
                         ->with([
                             'majors',
                             'reviews',

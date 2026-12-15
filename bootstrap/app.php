@@ -11,15 +11,18 @@ return Application::configure(basePath: dirname(__DIR__))
         commands: __DIR__.'/../routes/console.php',
         health: '/up',
     )
-    ->withMiddleware(function ($middleware) {
-        $middleware->api(prepend: [
-            \Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class,
-            \App\Http\Middleware\ParsePutPatchJsonBody::class,
-            \App\Http\Middleware\SanitizeInput::class,
-        ]);
-        $middleware->append(\App\Http\Middleware\LogActivity::class);
-    })
     ->withMiddleware(function (Middleware $middleware): void {
+        // Keep a single withMiddleware() call: a second one replaces the first one's groups.
+        // EnsureFrontendRequestsAreStateful must stay out: the dashboard uses bearer tokens,
+        // and stateful mode would demand a CSRF token on every POST from pocket.sd.
+        $middleware->api(prepend: [
+            \App\Http\Middleware\LimitPageSize::class,
+            \App\Http\Middleware\SecurityHeaders::class,
+        ]);
+
+        // There is no login page here, so signed-out requests get a 401 instead of a redirect.
+        $middleware->redirectGuestsTo(fn () => null);
+
         // Register middleware aliases
         $middleware->alias([
             'log.activity' => \App\Http\Middleware\LogActivity::class,
@@ -27,5 +30,5 @@ return Application::configure(basePath: dirname(__DIR__))
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
-        //
+        $exceptions->shouldRenderJsonWhen(fn ($request) => $request->is('api/*') || $request->expectsJson());
     })->create();

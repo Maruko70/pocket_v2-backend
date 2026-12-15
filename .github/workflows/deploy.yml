@@ -1,0 +1,116 @@
+name: Deploy API
+
+# Every push to main: test, build, upload over SSH.
+# Nothing is uploaded until the repository variable DEPLOY_ENABLED is "true".
+# Setup: docs/DEPLOY.md
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: List what would change on the server without changing it
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-api
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
+  deploy:
+    needs: tests
+    if: vars.DEPLOY_ENABLED == 'true' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    runs-on: ubuntu-latest
+    env:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+      DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+      PHP_BIN: ${{ vars.SERVER_PHP_BIN || 'php' }}
+      RUN_MIGRATIONS: ${{ vars.RUN_MIGRATIONS || 'false' }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ vars.PHP_VERSION || '8.3' }}
+          coverage: none
+
+      - name: Install production dependencies
+        run: composer install --no-dev --prefer-dist --optimize-autoloader --no-interaction --no-progress --no-scripts
+
+      - name: Prepare SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          : "${DEPLOY_PATH:?Set the DEPLOY_PATH repository variable}"
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/deploy
+          printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/deploy
+          cat > ~/.ssh/config <<EOF
+          Host pocket
+            HostName $SSH_HOST
+            User $SSH_USER
+            Port $SSH_PORT
+            IdentityFile ~/.ssh/deploy
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            ServerAliveInterval 30
+          EOF
+
+      - name: Back up the current code on the server
+        if: env.DRY_RUN != 'true'
+        run: |
+          ssh pocket "set -e
+            umask 077
+            cd '$DEPLOY_PATH' && test -f artisan
+            mkdir -p ~/deploy-backups
+            tar --ignore-failed-read -czf ~/deploy-backups/api-\$(date +%Y%m%d-%H%M%S).tar.gz --exclude=./storage --exclude=./vendor --exclude='./.env*' --exclude='*.sql' .
+            ls -1t ~/deploy-backups/api-*.tar.gz | tail -n +6 | xargs -r rm --"
+
+      - name: Upload
+        run: |
+          flags=(-rlcz --human-readable --stats)
+          [ "$DRY_RUN" = true ] && flags+=(--dry-run --itemize-changes)
+
+          # Folders that come entirely from the repository: removed files go too.
+          for dir in vendor app config database resources routes; do
+            rsync "${flags[@]}" --delete --exclude='*.sqlite' "$dir/" "pocket:$DEPLOY_PATH/$dir/"
+          done
+
+          # Everything else is only added or updated, so .env, storage/, uploads and
+          # the host's own index.php and .htaccess are never touched.
+          rsync "${flags[@]}" \
+            --exclude='/.git*' --exclude='/.env*' --exclude='/storage' --exclude='/bootstrap/cache' \
+            --exclude='/vendor' --exclude='/app' --exclude='/config' --exclude='/database' --exclude='/resources' --exclude='/routes' \
+            --exclude='/tests' --exclude='/scripts' --exclude='/docs' --exclude='*.sql' --exclude='*.md' \
+            --exclude='.htaccess' --exclude='/phpunit.xml' --exclude='/node_modules' \
+            ./ "pocket:$DEPLOY_PATH/"
+
+      - name: Refresh the application
+        if: env.DRY_RUN != 'true'
+        run: |
+          ssh pocket "set -e
+            cd '$DEPLOY_PATH'
+            rm -f bootstrap/cache/packages.php bootstrap/cache/services.php
+            $PHP_BIN artisan package:discover --ansi
+            if [ '$RUN_MIGRATIONS' = true ]; then $PHP_BIN artisan migrate --force; else $PHP_BIN artisan migrate:status --pending || true; fi
+            $PHP_BIN artisan config:cache
+            $PHP_BIN artisan route:cache
+            $PHP_BIN artisan queue:restart"
+
+      - name: Check the API answers
+        if: env.DRY_RUN != 'true'
+        run: curl --fail --silent --show-error --max-time 40 --retry 3 --retry-all-errors -o /dev/null "${{ vars.HEALTH_URL || 'https://pocket.sd/api/doctors/featured' }}"

@@ -2,6 +2,9 @@
 
 return [
 
+    // Dashboard admins have to sign in again after this many hours.
+    'session_hours' => (int) env('DASHBOARD_SESSION_HOURS', 12),
+
     /*
     |--------------------------------------------------------------------------
     | Dashboard permission keys

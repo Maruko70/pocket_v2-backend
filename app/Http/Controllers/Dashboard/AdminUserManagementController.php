@@ -8,6 +8,7 @@ use App\Rules\SudanPhoneNumber;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rule;
+use Laravel\Sanctum\PersonalAccessToken;
 
 class AdminUserManagementController extends Controller
 {
@@ -54,11 +55,13 @@ class AdminUserManagementController extends Controller
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'phone' => ['required', 'string', new SudanPhoneNumber(), 'unique:admin_users,phone'],
-            'password' => 'required|string|min:6',
+            'password' => 'required|string|min:10',
             'role' => 'nullable|string|in:admin,manager',
             'permissions' => 'nullable|array',
             'permissions.*' => 'string|in:' . implode(',', config('dashboard.permissions', [])),
         ]);
+
+        $this->authorizeGrant($request, null, $validated);
 
         $validated['phone'] = SudanPhoneNumber::normalize($validated['phone']);
         $validated['password'] = Hash::make($validated['password']);
@@ -71,6 +74,28 @@ class AdminUserManagementController extends Controller
             'message' => 'Admin user created successfully',
             'admin' => $admin,
         ], 201);
+    }
+
+    /**
+     * Managers with admins.manage must not be able to make themselves (or anyone
+     * else) more powerful than they are, or touch a full admin's account.
+     */
+    private function authorizeGrant(Request $request, ?AdminUser $target, array $validated): void
+    {
+        $actor = $request->user();
+        if ($actor->role === 'admin') {
+            return;
+        }
+
+        $newPermissions = array_diff($validated['permissions'] ?? [], $target?->permissions ?? []);
+
+        abort_if(
+            $target?->role === 'admin'
+                || ($validated['role'] ?? null) === 'admin'
+                || array_diff($newPermissions, $actor->permissions ?? []) !== [],
+            403,
+            'Only a full admin can do this.'
+        );
     }
 
     /**
@@ -97,9 +122,10 @@ class AdminUserManagementController extends Controller
             'permissions.*' => 'string|in:' . implode(',', config('dashboard.permissions', [])),
         ];
         if ($request->filled('password')) {
-            $rules['password'] = 'string|min:6';
+            $rules['password'] = 'string|min:10';
         }
         $validated = $request->validate($rules);
+        $this->authorizeGrant($request, $admin, $validated);
 
         if (isset($validated['phone'])) {
             $validated['phone'] = SudanPhoneNumber::normalize($validated['phone']);
@@ -114,6 +140,12 @@ class AdminUserManagementController extends Controller
         }
 
         $admin->update($validated);
+
+        // A changed password ends that admin's other sessions.
+        if (isset($validated['password'])) {
+            $current = PersonalAccessToken::findToken((string) $request->bearerToken());
+            $admin->tokens()->when($current, fn ($q) => $q->whereKeyNot($current->getKey()))->delete();
+        }
 
         return response()->json([
             'message' => 'Admin user updated successfully',
@@ -135,7 +167,9 @@ class AdminUserManagementController extends Controller
             ], 422);
         }
 
-        if (AdminUser::count() <= 1) {
+        $this->authorizeGrant($request, $admin, []);
+
+        if ($admin->role === 'admin' && AdminUser::where('role', 'admin')->count() <= 1) {
             return response()->json([
                 'message' => 'Cannot delete the last admin user.',
             ], 422);

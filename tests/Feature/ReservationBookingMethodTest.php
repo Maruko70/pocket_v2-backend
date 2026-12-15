@@ -53,7 +53,7 @@ class ReservationBookingMethodTest extends TestCase
         DoctorWeeklySchedule::create([
             'doctor_id' => $this->doctor->id,
             'complex_id' => $this->complexSlots->id,
-            'day_of_week' => now()->dayOfWeek,
+            'day_of_week' => now()->addDay()->dayOfWeek,
             'start_time' => '09:00',
             'end_time' => '17:00',
             'is_active' => true,

@@ -103,11 +103,11 @@ class DoctorUnavailabilityRequestController extends Controller
         foreach ($reservations as $reservation) {
             $previousStatus = $reservation->status;
             $reservation->update(['status' => 'cancelled']);
-            $this->notificationService->sendReservationStatusUpdate(
+            defer(fn () => rescue(fn () => $this->notificationService->sendReservationStatusUpdate(
                 $reservation,
                 $previousStatus,
                 'doctor_unavailable'
-            );
+            )));
         }
 
         $unavailabilityRequest->update([
@@ -116,7 +116,7 @@ class DoctorUnavailabilityRequestController extends Controller
             'reviewed_by' => auth()->id(),
         ]);
 
-        $this->notificationService->sendUnavailabilityRequestUpdate($unavailabilityRequest->fresh(), 'approved');
+        defer(fn () => rescue(fn () => $this->notificationService->sendUnavailabilityRequestUpdate($unavailabilityRequest->fresh(), 'approved')));
 
         return response()->json([
             'message' => 'Request approved successfully',
@@ -146,7 +146,7 @@ class DoctorUnavailabilityRequestController extends Controller
             'rejection_reason' => $rejectionReason,
         ]);
 
-        $this->notificationService->sendUnavailabilityRequestUpdate($unavailabilityRequest->fresh(), 'rejected');
+        defer(fn () => rescue(fn () => $this->notificationService->sendUnavailabilityRequestUpdate($unavailabilityRequest->fresh(), 'rejected')));
 
         return response()->json([
             'message' => 'Request rejected successfully',

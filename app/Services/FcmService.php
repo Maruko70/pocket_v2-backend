@@ -5,13 +5,21 @@ namespace App\Services;
 use App\Models\DeviceToken;
 use App\Models\DoctorDeviceToken;
 use Google\Auth\Credentials\ServiceAccountCredentials;
+use Google\Auth\HttpHandler\HttpHandlerFactory;
+use GuzzleHttp\Client;
 use Illuminate\Http\Client\Pool;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
 class FcmService
 {
+    /** Seconds. Firebase must never hold a PHP worker for long. */
+    protected const CONNECT_TIMEOUT = 3;
+
+    protected const TIMEOUT = 8;
+
     protected ?string $projectId;
 
     protected ?string $credentialsPath;
@@ -84,6 +92,8 @@ class FcmService
             $responses = Http::pool(function (Pool $pool) use ($chunk, $accessToken, $url, $data, $notification) {
                 foreach ($chunk as $index => $deviceToken) {
                     $pool->as((string) $index)
+                        ->connectTimeout(self::CONNECT_TIMEOUT)
+                        ->timeout(self::TIMEOUT)
                         ->withToken($accessToken)
                         ->acceptJson()
                         ->post($url, $this->buildV1Message($deviceToken, $data, $notification));
@@ -91,6 +101,13 @@ class FcmService
             });
 
             foreach ($responses as $response) {
+                // A pooled request that cannot connect yields an exception object.
+                if (! $response instanceof Response) {
+                    $failureCount++;
+                    Log::warning('FCM v1 push failed: '.($response instanceof \Throwable ? $response->getMessage() : 'no response'));
+                    continue;
+                }
+
                 if ($response->successful()) {
                     $successCount++;
                     continue;
@@ -224,7 +241,10 @@ class FcmService
     {
         return Cache::remember('fcm_v1_access_token', 3300, function () {
             $credentials = $this->createCredentials();
-            $token = $credentials->fetchAuthToken();
+            $token = $credentials->fetchAuthToken(HttpHandlerFactory::build(new Client([
+                'connect_timeout' => self::CONNECT_TIMEOUT,
+                'timeout' => self::TIMEOUT,
+            ])));
 
             if (empty($token['access_token'])) {
                 throw new \RuntimeException('Firebase did not return an access token.');

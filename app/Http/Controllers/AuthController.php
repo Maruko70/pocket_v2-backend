@@ -106,12 +106,30 @@ class AuthController extends Controller
         if ($doctorUser && Hash::check($request->password, $doctorUser->password)) {
             $token = $doctorUser->createToken('doctor_portal_token')->plainTextToken;
 
+            // Doctors also get a patient session (linked by phone) so they can
+            // use the base app features alongside the doctor portal.
+            $patientUser = User::where('phone', $normalizedPhone)->first();
+            if (!$patientUser) {
+                $patientUser = User::create([
+                    'name' => $doctorUser->doctor->name,
+                    'phone' => $normalizedPhone,
+                    'password' => Hash::make($request->password),
+                ]);
+                $patientUser->forceFill([
+                    'status' => 'active',
+                    'verified_at' => now(),
+                ])->save();
+            }
+            $patientToken = $patientUser->createToken('auth_token')->plainTextToken;
+
             return response()->json([
                 'message' => 'Login successful',
                 'type' => 'doctor',
                 'token' => $token,
                 'user' => $doctorUser->load('doctor'),
                 'doctor' => $doctorUser->doctor->load(['complexes', 'majors']),
+                'patient_token' => $patientToken,
+                'patient_user' => $patientUser,
             ]);
         }
 

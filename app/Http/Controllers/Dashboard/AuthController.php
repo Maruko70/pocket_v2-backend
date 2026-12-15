@@ -37,7 +37,11 @@ class AuthController extends Controller
             ], 401);
         }
 
-        $token = $admin->createToken('dashboard_token')->plainTextToken;
+        $token = $admin->createToken(
+            'dashboard_token',
+            ['*'],
+            now()->addHours(config('dashboard.session_hours'))
+        )->plainTextToken;
 
         return response()->json([
             'message' => 'Login successful',

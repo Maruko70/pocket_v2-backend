@@ -7,11 +7,13 @@ use App\Models\Doctor;
 use App\Models\DoctorUser;
 use App\Rules\SudanPhoneNumber;
 use App\Services\DoctorStatusService;
+use App\Support\DoctorCache;
+use App\Support\PublicStorageUrl;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
 
 class DoctorManagementController extends Controller
 {
@@ -68,8 +70,17 @@ class DoctorManagementController extends Controller
 
         $doctors = $query->paginate($perPage, ['*'], 'page', $page);
 
+        $items = collect($doctors->items())->map(function ($doctor) {
+            $arr = $doctor->toArray();
+            if (! empty($arr['image'])) {
+                $arr['image'] = PublicStorageUrl::resolve($arr['image']);
+            }
+
+            return $arr;
+        })->values()->all();
+
         return response()->json([
-            'doctors' => $doctors->items(),
+            'doctors' => $items,
             'pagination' => [
                 'current_page' => $doctors->currentPage(),
                 'per_page' => $doctors->perPage(),
@@ -84,7 +95,7 @@ class DoctorManagementController extends Controller
         $validator = Validator::make($request->all(), [
             'name' => 'required|string|max:255',
             'bio' => 'nullable|string',
-            'image' => 'nullable|image|max:2048',
+            'image' => 'nullable|file|mimes:jpeg,jpg,png,gif,webp|max:2048',
             'complex_ids' => 'nullable|array',
             'complex_ids.*' => 'exists:complexes,id',
             'major_ids' => 'nullable|array',
@@ -111,6 +122,7 @@ class DoctorManagementController extends Controller
         }
 
         // Check phone uniqueness before creating doctor (only if creating account)
+        $normalizedPhone = null;
         if ($request->filled('account_phone')) {
             $normalizedPhone = SudanPhoneNumber::normalize($request->account_phone);
             if (DoctorUser::where('phone', $normalizedPhone)->exists()) {
@@ -121,38 +133,47 @@ class DoctorManagementController extends Controller
             }
         }
 
-        $data = $request->only(['name', 'bio']);
-        $data['status'] = 'active';
+        $doctor = DB::transaction(function () use ($request, $normalizedPhone) {
+            $data = $request->only(['name', 'bio']);
+            $data['status'] = 'active';
 
-        if ($request->hasFile('image')) {
-            $data['image'] = $request->file('image')->store('doctors', 'public');
+            if ($request->hasFile('image')) {
+                $data['image'] = $request->file('image')->store('doctors', 'public');
+            }
+
+            $doctor = Doctor::create($data);
+
+            if ($request->has('complex_ids')) {
+                $doctor->complexes()->attach($request->input('complex_ids', []));
+            }
+
+            if ($request->has('major_ids')) {
+                $doctor->majors()->attach($request->input('major_ids', []));
+            }
+
+            // Create doctor user (portal login) if phone and password provided
+            if ($normalizedPhone && $request->filled('account_password')) {
+                DoctorUser::create([
+                    'doctor_id' => $doctor->id,
+                    'phone' => $normalizedPhone,
+                    'password' => $request->account_password,
+                ]);
+            }
+
+            return $doctor;
+        });
+
+        DoctorCache::flush();
+
+        $doctor->load(['complexes', 'majors', 'doctorUser']);
+        $payload = $doctor->toArray();
+        if (! empty($payload['image'])) {
+            $payload['image'] = PublicStorageUrl::resolve($payload['image']);
         }
-
-        $doctor = Doctor::create($data);
-
-        if ($request->has('complex_ids')) {
-            $doctor->complexes()->attach($request->complex_ids);
-        }
-
-        if ($request->has('major_ids')) {
-            $doctor->majors()->attach($request->major_ids);
-        }
-
-        // Create doctor user (portal login) if phone and password provided
-        if ($request->filled('account_phone') && $request->filled('account_password')) {
-            DoctorUser::create([
-                'doctor_id' => $doctor->id,
-                'phone' => SudanPhoneNumber::normalize($request->account_phone),
-                'password' => $request->account_password,
-            ]);
-        }
-
-        // Clear cache
-        Cache::forget('doctors_search_*');
 
         return response()->json([
             'message' => 'Doctor created successfully',
-            'doctor' => $doctor->load(['complexes', 'majors']),
+            'doctor' => $payload,
         ], 201);
     }
 
@@ -161,6 +182,9 @@ class DoctorManagementController extends Controller
         $doctor = Doctor::with(['complexes', 'majors', 'statusHistory', 'doctorUser'])->findOrFail($id);
 
         $doctorArray = $doctor->toArray();
+        if (! empty($doctorArray['image'])) {
+            $doctorArray['image'] = PublicStorageUrl::resolve($doctorArray['image']);
+        }
         if ($doctor->doctorUser) {
             $doctorArray['doctor_user'] = ['phone' => $doctor->doctorUser->phone];
         }
@@ -172,18 +196,25 @@ class DoctorManagementController extends Controller
 
     public function update(Request $request, $id)
     {
-        $doctor = Doctor::findOrFail($id);
+        $doctor = Doctor::with('doctorUser')->findOrFail($id);
+        $hasPortalAccount = (bool) $doctor->doctorUser;
 
         $validator = Validator::make($request->all(), [
             'name' => 'sometimes|string|max:255',
             'bio' => 'nullable|string',
-            'image' => 'nullable|image|max:2048',
+            'image' => 'nullable|file|mimes:jpeg,jpg,png,gif,webp|max:2048',
             'complex_ids' => 'nullable|array',
             'complex_ids.*' => 'exists:complexes,id',
             'major_ids' => 'nullable|array',
             'major_ids.*' => 'exists:majors,id',
             'account_phone' => ['nullable', 'string', new SudanPhoneNumber()],
-            'account_password' => 'nullable|string|min:6|required_with:account_phone',
+            // Password required with phone only when creating a new portal account.
+            'account_password' => [
+                'nullable',
+                'string',
+                'min:6',
+                $hasPortalAccount ? 'nullable' : 'required_with:account_phone',
+            ],
         ]);
 
         if ($validator->fails()) {
@@ -193,68 +224,151 @@ class DoctorManagementController extends Controller
             ], 422);
         }
 
-        if ($request->filled('account_phone') xor $request->filled('account_password')) {
-            return response()->json([
-                'message' => 'Validation failed',
-                'errors' => ['account_phone' => ['Both phone and password are required to create or reset portal account.']],
-            ], 422);
-        }
+        $wantsAccountUpdate = $request->filled('account_phone') || $request->filled('account_password');
 
-        $data = $request->only(['name', 'bio']);
-
-        if ($request->hasFile('image')) {
-            if ($doctor->image) {
-                Storage::disk('public')->delete($doctor->image);
+        // Creating a new portal account needs both phone and password.
+        if ($wantsAccountUpdate && ! $hasPortalAccount) {
+            if (! $request->filled('account_phone') || ! $request->filled('account_password')) {
+                return response()->json([
+                    'message' => 'Validation failed',
+                    'errors' => [
+                        'account_phone' => ['Both phone and password are required to create a doctor portal account.'],
+                    ],
+                ], 422);
             }
-            $data['image'] = $request->file('image')->store('doctors', 'public');
         }
 
-        $doctor->update($data);
-
-        if ($request->has('complex_ids')) {
-            $doctor->complexes()->sync($request->complex_ids);
-        }
-
-        if ($request->has('major_ids')) {
-            $doctor->majors()->sync($request->major_ids);
-        }
-
-        // Create or reset doctor portal account when both phone and password provided
-        if ($request->filled('account_phone') && $request->filled('account_password')) {
+        // Resolve phone for account changes before mutating the doctor.
+        $normalizedPhone = null;
+        if ($request->filled('account_phone')) {
             $normalizedPhone = SudanPhoneNumber::normalize($request->account_phone);
-            $existing = DoctorUser::where('phone', $normalizedPhone)->where('doctor_id', '!=', $doctor->id)->first();
+        } elseif ($request->filled('account_password') && $hasPortalAccount) {
+            $normalizedPhone = $doctor->doctorUser->phone;
+        }
+
+        if ($normalizedPhone) {
+            $existing = DoctorUser::where('phone', $normalizedPhone)
+                ->where('doctor_id', '!=', $doctor->id)
+                ->first();
             if ($existing) {
                 return response()->json([
                     'message' => 'Validation failed',
                     'errors' => ['account_phone' => ['This phone number is already used by another doctor account.']],
                 ], 422);
             }
-            DoctorUser::updateOrCreate(
-                ['doctor_id' => $doctor->id],
-                [
-                    'phone' => $normalizedPhone,
-                    'password' => $request->account_password,
-                ]
-            );
         }
 
-        // Clear cache
-        Cache::forget('doctor_' . $doctor->id);
-        Cache::forget('doctors_search_*');
+        $doctor = DB::transaction(function () use ($request, $doctor, $wantsAccountUpdate, $normalizedPhone) {
+            $data = $request->only(['name', 'bio']);
+
+            if ($request->hasFile('image')) {
+                if ($doctor->image) {
+                    Storage::disk('public')->delete($doctor->image);
+                }
+                $data['image'] = $request->file('image')->store('doctors', 'public');
+            }
+
+            if (! empty($data)) {
+                $doctor->update($data);
+            }
+
+            if ($request->has('complex_ids')) {
+                $doctor->complexes()->sync($request->input('complex_ids', []));
+            }
+
+            if ($request->has('major_ids')) {
+                $doctor->majors()->sync($request->input('major_ids', []));
+            }
+
+            if ($wantsAccountUpdate && $normalizedPhone) {
+                $accountData = ['phone' => $normalizedPhone];
+                if ($request->filled('account_password')) {
+                    $accountData['password'] = $request->account_password;
+                }
+
+                DoctorUser::updateOrCreate(
+                    ['doctor_id' => $doctor->id],
+                    $accountData
+                );
+            }
+
+            return $doctor->fresh();
+        });
+
+        DoctorCache::flush();
+
+        $doctor->load(['complexes', 'majors', 'doctorUser']);
+        $payload = $doctor->toArray();
+        if (! empty($payload['image'])) {
+            $payload['image'] = PublicStorageUrl::resolve($payload['image']);
+        }
 
         return response()->json([
             'message' => 'Doctor updated successfully',
-            'doctor' => $doctor->load(['complexes', 'majors', 'doctorUser']),
+            'doctor' => $payload,
         ]);
     }
 
     public function destroy($id)
     {
         $doctor = Doctor::findOrFail($id);
+
+        if ($doctor->image) {
+            Storage::disk('public')->delete($doctor->image);
+        }
+
         $doctor->delete();
+
+        DoctorCache::flush();
 
         return response()->json([
             'message' => 'Doctor deleted successfully',
+        ]);
+    }
+
+    /**
+     * Delete multiple doctors at once.
+     */
+    public function bulkDestroy(Request $request)
+    {
+        $validator = Validator::make($request->all(), [
+            'doctor_ids' => 'required|array|min:1|max:100',
+            'doctor_ids.*' => 'integer|distinct|exists:doctors,id',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'message' => 'Validation failed',
+                'errors' => $validator->errors(),
+            ], 422);
+        }
+
+        $doctorIds = $request->input('doctor_ids', []);
+        $doctors = Doctor::whereIn('id', $doctorIds)->get();
+
+        $deleted = DB::transaction(function () use ($doctors) {
+            $count = 0;
+
+            foreach ($doctors as $doctor) {
+                if ($doctor->image) {
+                    Storage::disk('public')->delete($doctor->image);
+                }
+
+                DoctorCache::flush();
+                $doctor->delete();
+                $count++;
+            }
+
+            return $count;
+        });
+
+        DoctorCache::flush();
+
+        return response()->json([
+            'message' => $deleted === 1
+                ? '1 doctor deleted successfully'
+                : "{$deleted} doctors deleted successfully",
+            'count' => $deleted,
         ]);
     }
 
@@ -265,8 +379,9 @@ class DoctorManagementController extends Controller
         $validator = Validator::make($request->all(), [
             'status' => 'required|in:active,unavailable,suspended,disabled',
             'from_date' => 'required|date',
-            'to_date' => 'nullable|date|after:from_date',
+            'to_date' => 'nullable|date|after_or_equal:from_date',
             'is_auto_reactivate' => 'boolean',
+            'start_mode' => 'nullable|in:immediate,start_of_day',
         ]);
 
         if ($validator->fails()) {
@@ -276,18 +391,44 @@ class DoctorManagementController extends Controller
             ], 422);
         }
 
-        $this->statusService->setDoctorStatus(
-            $doctor,
-            $request->status,
-            \Carbon\Carbon::parse($request->from_date, 'Africa/Khartoum'),
-            $request->to_date ? \Carbon\Carbon::parse($request->to_date, 'Africa/Khartoum') : null,
-            $request->is_auto_reactivate ?? false
-        );
+        [$fromDate, $toDate, $autoReactivate] = $this->resolveStatusWindow($request);
+
+        $this->statusService->setDoctorStatus($doctor, $request->status, $fromDate, $toDate, $autoReactivate);
 
         return response()->json([
             'message' => 'Doctor status updated successfully',
             'doctor' => $doctor->fresh(),
         ]);
+    }
+
+    /**
+     * Turn the requested range and start mode into the window to store.
+     *
+     * immediate:    starts now, even when the range begins later.
+     * start_of_day: starts at 00:00 of the first day. Today's 00:00 has already
+     *               passed, so a range beginning today starts at midnight tonight.
+     *
+     * @return array{0: \Carbon\Carbon, 1: ?\Carbon\Carbon, 2: bool}
+     */
+    private function resolveStatusWindow(Request $request): array
+    {
+        $today = \Carbon\Carbon::now(DoctorStatusService::TZ)->startOfDay();
+        $from = \Carbon\Carbon::parse($request->from_date, DoctorStatusService::TZ)->startOfDay();
+        $to = $request->to_date ? \Carbon\Carbon::parse($request->to_date, DoctorStatusService::TZ)->startOfDay() : null;
+
+        if ($request->start_mode === 'immediate') {
+            $from = $today->copy();
+        } elseif ($request->start_mode === 'start_of_day' && $from->lte($today)) {
+            $from = $today->copy()->addDay();
+        }
+
+        if ($to && $to->lt($from)) {
+            throw ValidationException::withMessages([
+                'to_date' => ['The last day must be on or after the day the status starts.'],
+            ]);
+        }
+
+        return [$from, $to, $request->boolean('is_auto_reactivate', $to !== null)];
     }
 
     public function bulkUpdateStatus(Request $request)
@@ -297,8 +438,9 @@ class DoctorManagementController extends Controller
             'doctor_ids.*' => 'exists:doctors,id',
             'status' => 'required|in:active,unavailable,suspended,disabled',
             'from_date' => 'required|date',
-            'to_date' => 'nullable|date|after:from_date',
+            'to_date' => 'nullable|date|after_or_equal:from_date',
             'is_auto_reactivate' => 'boolean',
+            'start_mode' => 'nullable|in:immediate,start_of_day',
         ]);
 
         if ($validator->fails()) {
@@ -309,16 +451,12 @@ class DoctorManagementController extends Controller
         }
 
         $doctors = Doctor::whereIn('id', $request->doctor_ids)->get();
+        [$fromDate, $toDate, $autoReactivate] = $this->resolveStatusWindow($request);
+
         $updated = [];
 
         foreach ($doctors as $doctor) {
-            $this->statusService->setDoctorStatus(
-                $doctor,
-                $request->status,
-                \Carbon\Carbon::parse($request->from_date, 'Africa/Khartoum'),
-                $request->to_date ? \Carbon\Carbon::parse($request->to_date, 'Africa/Khartoum') : null,
-                $request->is_auto_reactivate ?? false
-            );
+            $this->statusService->setDoctorStatus($doctor, $request->status, $fromDate, $toDate, $autoReactivate);
             $updated[] = $doctor->fresh();
         }
 
@@ -379,7 +517,7 @@ class DoctorManagementController extends Controller
 
     public function featured()
     {
-        $doctors = Doctor::active()
+        $doctors = Doctor::visible()
             ->featured()
             ->with(['complexes', 'majors'])
             ->get();
@@ -407,15 +545,16 @@ class DoctorManagementController extends Controller
         $doctorIds = $request->input('doctor_ids', []);
 
         if ($doctorIds !== []) {
-            $activeCount = Doctor::whereIn('id', $doctorIds)
-                ->where('status', 'active')
+            // Active and unavailable doctors can be featured; suspended/disabled cannot.
+            $visibleCount = Doctor::whereIn('id', $doctorIds)
+                ->visible()
                 ->count();
 
-            if ($activeCount !== count($doctorIds)) {
+            if ($visibleCount !== count($doctorIds)) {
                 return response()->json([
                     'message' => 'Validation failed',
                     'errors' => [
-                        'doctor_ids' => ['Only active doctors can be featured.'],
+                        'doctor_ids' => ['Only active or unavailable doctors can be featured.'],
                     ],
                 ], 422);
             }
@@ -431,7 +570,7 @@ class DoctorManagementController extends Controller
             }
         });
 
-        Cache::forget('doctors_featured_curated');
+        DoctorCache::flush();
 
         return response()->json([
             'message' => 'Featured doctors updated successfully',

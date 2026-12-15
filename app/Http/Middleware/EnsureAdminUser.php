@@ -28,7 +28,14 @@ class EnsureAdminUser
         // Find the token in the database
         $accessToken = PersonalAccessToken::findToken($token);
         
-        if (!$accessToken) {
+        // findToken() does not check expiry. Tokens issued before expiry existed
+        // have no expires_at, so their age is checked as well.
+        $expired = $accessToken && (
+            $accessToken->expires_at?->isPast()
+            || $accessToken->created_at?->lt(now()->subHours(config('dashboard.session_hours')))
+        );
+
+        if (!$accessToken || $expired) {
             return response()->json([
                 'message' => 'Invalid token',
             ], 401);

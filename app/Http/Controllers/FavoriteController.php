@@ -15,9 +15,9 @@ class FavoriteController extends Controller
         $page = $request->get('page', 1);
 
         $favorites = UserFavorite::where('user_id', $request->user()->id)
-            ->whereHas('doctor', fn ($q) => $q->where('status', 'active'))
+            ->whereHas('doctor', fn ($q) => $q->visible())
             ->with(['doctor' => function ($query) {
-                $query->where('status', 'active')
+                $query->visible()
                     ->with(['complexes' => function ($q) {
                         $q->where('is_active', true);
                     }, 'majors', 'reviews']);
@@ -58,7 +58,7 @@ class FavoriteController extends Controller
             ], 422);
         }
 
-        $doctor = Doctor::where('id', $request->doctor_id)->where('status', 'active')->first();
+        $doctor = Doctor::visible()->where('id', $request->doctor_id)->first();
         if (!$doctor) {
             return response()->json([
                 'message' => 'This doctor is not available for favorites.',
@@ -85,7 +85,7 @@ class FavoriteController extends Controller
         return response()->json([
             'message' => 'Doctor added to favorites',
             'favorite' => $favorite->load(['doctor' => function ($query) {
-                $query->where('status', 'active')
+                $query->visible()
                     ->with(['complexes' => function ($q) {
                         $q->where('is_active', true);
                     }, 'majors', 'reviews']);
@@ -107,7 +107,7 @@ class FavoriteController extends Controller
 
     public function toggle(Request $request, $doctorId)
     {
-        $doctor = Doctor::where('id', $doctorId)->where('status', 'active')->first();
+        $doctor = Doctor::visible()->where('id', $doctorId)->first();
         if (!$doctor) {
             return response()->json([
                 'message' => 'This doctor is not available for favorites.',
@@ -133,7 +133,7 @@ class FavoriteController extends Controller
                 'message' => 'Doctor added to favorites',
                 'is_favorite' => true,
                 'favorite' => $favorite->load(['doctor' => function ($query) {
-                    $query->where('status', 'active')
+                    $query->visible()
                         ->with(['complexes' => function ($q) {
                             $q->where('is_active', true);
                         }, 'majors']);
@@ -142,4 +142,3 @@ class FavoriteController extends Controller
         }
     }
 }
-

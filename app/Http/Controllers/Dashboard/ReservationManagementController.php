@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Dashboard;
 
 use App\Http\Controllers\Controller;
 use App\Models\Complex;
+use App\Models\Doctor;
 use App\Models\DoctorAvailability;
 use App\Models\DoctorPausedDate;
 use App\Models\DoctorTicketConfig;
@@ -11,11 +12,12 @@ use App\Models\DoctorWeeklySchedule;
 use App\Models\Reservation;
 use App\Models\User;
 use App\Rules\SudanPhoneNumber;
+use App\Services\DoctorStatusService;
 use App\Services\NotificationService;
 use App\Services\ReservationService;
+use App\Support\DoctorCache;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
@@ -29,6 +31,13 @@ class ReservationManagementController extends Controller
             'doctor_id' => 'required|exists:doctors,id',
             'complex_id' => 'required|exists:complexes,id',
         ]);
+
+        $doctor = Doctor::findOrFail($request->doctor_id);
+        if (app(DoctorStatusService::class)->isIndefinitelyUnbookable($doctor)) {
+            return response()->json([
+                'available_days' => [],
+            ]);
+        }
 
         $availableDays = DoctorWeeklySchedule::where('doctor_id', $request->doctor_id)
             ->where('complex_id', $request->complex_id)
@@ -50,15 +59,24 @@ class ReservationManagementController extends Controller
         ]);
 
         $fromDate = $request->get('from_date', Carbon::now('Africa/Khartoum')->toDateString());
+        $doctor = Doctor::findOrFail($request->doctor_id);
 
-        $dates = DoctorPausedDate::where('doctor_id', $request->doctor_id)
+        $paused = DoctorPausedDate::where('doctor_id', $request->doctor_id)
             ->where('date', '>=', $fromDate)
             ->orderBy('date')
             ->get()
+            ->toBase()
             ->map(fn ($d) => $d->date->format('Y-m-d'));
 
+        $blockedByStatus = app(DoctorStatusService::class)->unbookableDateStrings($doctor, $fromDate);
+
+        $today = Carbon::now(DoctorStatusService::TZ)->toDateString();
+        $sameDay = $fromDate <= $today ? [$today] : [];
+
+        $dates = $paused->merge($blockedByStatus)->merge($sameDay)->unique()->sort()->values()->all();
+
         return response()->json([
-            'dates' => $dates->values()->all(),
+            'dates' => $dates,
         ]);
     }
 
@@ -80,8 +98,11 @@ class ReservationManagementController extends Controller
         $date = Carbon::parse($request->date, 'Africa/Khartoum');
         $dayOfWeek = $date->dayOfWeek; // 0=Sunday..6=Saturday
         $dateString = $date->toDateString();
+        $doctor = Doctor::findOrFail($request->doctor_id);
 
-        if (DoctorPausedDate::where('doctor_id', $request->doctor_id)->where('date', $dateString)->exists()) {
+        if (ReservationService::bookingDateDeniedMessage($dateString)
+            || ! app(DoctorStatusService::class)->isBookableOn($doctor, $dateString)
+            || DoctorPausedDate::where('doctor_id', $request->doctor_id)->where('date', $dateString)->exists()) {
             return response()->json([
                 'availabilities' => [],
                 'is_paused' => true,
@@ -155,8 +176,11 @@ class ReservationManagementController extends Controller
         }
 
         $date = Carbon::parse($request->date, 'Africa/Khartoum')->toDateString();
+        $doctor = Doctor::findOrFail($request->doctor_id);
 
-        if (DoctorPausedDate::where('doctor_id', $request->doctor_id)->where('date', $date)->exists()) {
+        if (ReservationService::bookingDateDeniedMessage($date)
+            || ! app(DoctorStatusService::class)->isBookableOn($doctor, $date)
+            || DoctorPausedDate::where('doctor_id', $request->doctor_id)->where('date', $date)->exists()) {
             return response()->json([
                 'tickets' => [],
                 'is_paused' => true,
@@ -355,14 +379,15 @@ class ReservationManagementController extends Controller
         }
 
         if ($request->status === 'completed') {
-            Cache::forget('doctor_' . $reservation->doctor_id);
+            DoctorCache::flush();
         }
 
         // Notify user about the status change
-        app(NotificationService::class)->sendReservationStatusUpdate(
-            $reservation->load(['user', 'doctor', 'complex']),
+        $reservation->load(['user', 'doctor', 'complex']);
+        defer(fn () => rescue(fn () => app(NotificationService::class)->sendReservationStatusUpdate(
+            $reservation,
             $previousStatus
-        );
+        )));
 
         return response()->json([
             'message' => 'Reservation status updated successfully',
@@ -409,7 +434,8 @@ class ReservationManagementController extends Controller
             $query->whereDate('date', '<=', $request->end_date);
         }
 
-        $reservations = $query->orderBy('date')->orderBy('time')->get();
+        // Streamed in chunks: loading the full history at once exhausts PHP memory.
+        $reservations = $query->orderBy('date')->orderBy('time')->orderBy('id')->lazy(500);
 
         $filename = 'reservations-' . now()->format('Y-m-d-His') . '.csv';
 
@@ -432,7 +458,7 @@ class ReservationManagementController extends Controller
                     $r->id,
                     $r->date?->format('Y-m-d'),
                     $r->time ? (\Carbon\Carbon::parse($r->time)->format('H:i')) : '',
-                    $r->patient_name,
+                    preg_match('/^[=+\-@\t\r]/', (string) $r->patient_name) ? "'".$r->patient_name : $r->patient_name, // no spreadsheet formulas
                     $r->patient_phone,
                     $r->status,
                     $r->doctor?->name ?? '',

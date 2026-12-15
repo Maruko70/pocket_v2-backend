@@ -216,7 +216,7 @@ class NotificationService
         }
 
         try {
-            Http::post($apiUrl, [
+            Http::connectTimeout(3)->timeout(8)->post($apiUrl, [
                 'phone' => $phone,
                 'message' => $message,
                 'api_key' => $apiKey,

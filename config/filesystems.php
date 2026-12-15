@@ -41,8 +41,24 @@ return [
         'public' => [
             'driver' => 'local',
             'root' => storage_path('app/public'),
-            'url' => env('APP_URL').'/storage',
+            // Served via MediaController (/api/media/...) to avoid Apache 403 on
+            // public/storage symlinks for newly created folders (e.g. doctors/).
+            'url' => env('FILESYSTEM_PUBLIC_URL', (static function () {
+                $base = rtrim((string) env('APP_URL', 'http://localhost'), '/');
+
+                return str_ends_with($base, '/api') ? $base.'/media' : $base.'/api/media';
+            })()),
             'visibility' => 'public',
+            'permissions' => [
+                'file' => [
+                    'public' => 0644,
+                    'private' => 0600,
+                ],
+                'dir' => [
+                    'public' => 0755,
+                    'private' => 0700,
+                ],
+            ],
             'throw' => false,
             'report' => false,
         ],

@@ -69,7 +69,7 @@ class MajorController extends Controller
                 ->values()
                 ->all();
 
-            $doctorsQuery = \App\Models\Doctor::where('status', 'active')
+            $doctorsQuery = \App\Models\Doctor::visible()
                 ->with(['complexes' => function ($q) {
                     $q->where('is_active', true);
                 }, 'majors']);
@@ -83,7 +83,7 @@ class MajorController extends Controller
             }
         } else {
             $doctors = $major->doctors()
-                ->where('status', 'active')
+                ->visible()
                 ->with(['complexes' => function ($q) {
                     $q->where('is_active', true);
                 }, 'majors'])
@@ -123,7 +123,7 @@ class MajorController extends Controller
             $doctorIds = array_values(array_intersect($doctorIds, $doctorIdsAtComplex));
         }
 
-        $doctorsQuery = \App\Models\Doctor::where('status', 'active')
+        $doctorsQuery = \App\Models\Doctor::visible()
             ->with(['complexes' => function ($q) {
                 $q->where('is_active', true);
             }, 'majors']);

@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\DoctorCache;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
@@ -24,6 +25,13 @@ class Doctor extends Model
         'status' => 'string',
         'featured_sort' => 'integer',
     ];
+
+    protected static function booted(): void
+    {
+        // A suspension must disappear from cached app listings straight away.
+        static::saved(fn () => DoctorCache::flush());
+        static::deleted(fn () => DoctorCache::flush());
+    }
 
     public function complexes(): BelongsToMany
     {
@@ -110,9 +118,34 @@ class Doctor extends Model
         return $this->status === 'active';
     }
 
+    /**
+     * Visible in the mobile app (search, complexes, majors, favorites, etc.).
+     * Suspended/disabled doctors remain hidden.
+     */
+    public function isVisible(): bool
+    {
+        return in_array($this->status, ['active', 'unavailable'], true);
+    }
+
+    /**
+     * Can accept new reservations.
+     */
+    public function isBookable(): bool
+    {
+        return $this->status === 'active';
+    }
+
     public function scopeActive($query)
     {
         return $query->where('status', 'active');
+    }
+
+    /**
+     * Doctors shown to patients: active and temporarily unavailable.
+     */
+    public function scopeVisible($query)
+    {
+        return $query->whereIn('status', ['active', 'unavailable']);
     }
 
     public function scopeFeatured($query)

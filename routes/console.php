@@ -1,6 +1,5 @@
 <?php
 
-use App\Jobs\CheckDoctorStatusJob;
 use App\Jobs\MarkNoShowReservationsJob;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
@@ -11,8 +10,8 @@ Artisan::command('inspire', function () {
 })->purpose('Display an inspiring quote');
 
 Schedule::call(function () {
-    CheckDoctorStatusJob::dispatch();
-})->dailyAt('00:00')->timezone('Africa/Khartoum');
+    app(\App\Services\DoctorStatusService::class)->checkAndUpdateStatuses();
+})->everyFiveMinutes()->timezone('Africa/Khartoum'); // opens and suspends doctors at 00:00; retries if a run is missed
 
 Schedule::call(function () {
     MarkNoShowReservationsJob::dispatch();

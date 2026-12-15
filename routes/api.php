@@ -13,10 +13,10 @@ use Illuminate\Support\Facades\Route;
 
 // Public routes
 Route::post('/auth/register', [AuthController::class, 'register']);
-Route::post('/auth/login', [AuthController::class, 'login']);
-Route::post('/auth/login-unified', [AuthController::class, 'loginUnified']);
-Route::post('/auth/forgot-password', [AuthController::class, 'forgotPassword']);
-Route::post('/auth/reset-password', [AuthController::class, 'resetPassword']);
+Route::post('/auth/login', [AuthController::class, 'login'])->middleware('throttle:login');
+Route::post('/auth/login-unified', [AuthController::class, 'loginUnified'])->middleware('throttle:login');
+Route::post('/auth/forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:login');
+Route::post('/auth/reset-password', [AuthController::class, 'resetPassword'])->middleware('throttle:login');
 
 // Public media fallback (prefer /storage/* when nginx serves it)
 Route::get('/media/{path}', [MediaController::class, 'show'])->where('path', '.*');
@@ -34,6 +34,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/doctors/{id}', [DoctorController::class, 'show']);
     Route::get('/doctors/{id}/complexes', [DoctorController::class, 'complexes']);
     Route::get('/doctors/{id}/available-days', [DoctorController::class, 'availableDays']);
+    Route::get('/doctors/{id}/available-dates', [DoctorController::class, 'availableDates']);
     Route::get('/doctors/{id}/availability', [DoctorController::class, 'availability']);
     Route::get('/doctors/{id}/ticket-availability', [DoctorController::class, 'ticketAvailability']);
 

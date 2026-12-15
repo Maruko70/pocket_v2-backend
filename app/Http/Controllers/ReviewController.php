@@ -6,14 +6,14 @@ use App\Models\Doctor;
 use App\Models\Reservation;
 use App\Models\Review;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
+use App\Support\DoctorCache;
 use Illuminate\Support\Facades\Validator;
 
 class ReviewController extends Controller
 {
     public function index(Request $request, $doctorId)
     {
-        $doctor = Doctor::where('id', $doctorId)->where('status', 'active')->first();
+        $doctor = Doctor::visible()->where('id', $doctorId)->first();
         if (!$doctor) {
             return response()->json(['message' => 'Doctor not found.'], 404);
         }
@@ -94,7 +94,7 @@ class ReviewController extends Controller
             'comment' => $request->comment,
         ]);
 
-        Cache::forget('doctor_' . $request->doctor_id);
+        DoctorCache::flush();
 
         return response()->json([
             'message' => 'Review created successfully',

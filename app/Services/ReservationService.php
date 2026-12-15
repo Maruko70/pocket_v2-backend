@@ -3,9 +3,11 @@
 namespace App\Services;
 
 use App\Models\Complex;
+use App\Models\Doctor;
 use App\Models\DoctorAvailability;
 use App\Models\DoctorPausedDate;
 use App\Models\DoctorTicketConfig;
+use App\Models\DoctorWeeklySchedule;
 use App\Models\Reservation;
 use App\Models\User;
 use App\Rules\SudanPhoneNumber;
@@ -15,15 +17,35 @@ use Illuminate\Support\Facades\DB;
 
 class ReservationService
 {
-    protected $notificationService;
+    public function __construct(
+        protected NotificationService $notificationService,
+        protected DoctorStatusService $statusService,
+    ) {}
 
-    public function __construct(NotificationService $notificationService)
+    /**
+     * First calendar day that can be booked. Same-day booking is closed for
+     * everyone (patients and dashboard staff), so this is tomorrow in Khartoum.
+     */
+    public static function earliestBookableDate(): string
     {
-        $this->notificationService = $notificationService;
+        return Carbon::now(DoctorStatusService::TZ)->addDay()->toDateString();
+    }
+
+    public static function bookingDateDeniedMessage(Carbon|string $date): ?string
+    {
+        $day = Carbon::parse($date, DoctorStatusService::TZ)->toDateString();
+
+        return $day < self::earliestBookableDate()
+            ? 'Same-day reservations are not available. Please choose a date from tomorrow onwards.'
+            : null;
     }
 
     public function createReservation(User $user, array $data)
     {
+        if ($message = self::bookingDateDeniedMessage($data['date'])) {
+            throw new \Exception($message);
+        }
+
         $complex = Complex::findOrFail($data['complex_id']);
 
         if ($complex->usesTicketBooking()) {
@@ -37,9 +59,8 @@ class ReservationService
     {
         return DB::transaction(function () use ($user, $data) {
             $doctor = \App\Models\Doctor::findOrFail($data['doctor_id']);
-            if ($doctor->status !== 'active') {
-                throw new \Exception('Doctor is not available for reservations');
-            }
+            $date = Carbon::parse($data['date'], 'Africa/Khartoum')->toDateString();
+            $this->assertDoctorAcceptsReservationsOn($doctor, $date);
 
             $complex = Complex::findOrFail($data['complex_id']);
             if (!$complex->usesTicketBooking()) {
@@ -54,8 +75,6 @@ class ReservationService
             if (!$config) {
                 throw new \Exception('Ticket booking is not configured for this doctor at this complex');
             }
-
-            $date = Carbon::parse($data['date'], 'Africa/Khartoum')->toDateString();
 
             if (DoctorPausedDate::where('doctor_id', $data['doctor_id'])->where('date', $date)->exists()) {
                 throw new \Exception('Doctor is not accepting new reservations for this date');
@@ -121,7 +140,7 @@ class ReservationService
                 'status' => 'pending',
             ]);
 
-            $this->notificationService->sendReservationConfirmation($user, $reservation);
+            $this->notifyAfterResponse($user, $reservation);
 
             return $reservation;
         });
@@ -131,11 +150,8 @@ class ReservationService
     {
         return DB::transaction(function () use ($user, $data) {
             $doctor = \App\Models\Doctor::findOrFail($data['doctor_id']);
-            if ($doctor->status !== 'active') {
-                throw new \Exception('Doctor is not available for reservations');
-            }
-
             $date = Carbon::parse($data['date'], 'Africa/Khartoum');
+            $this->assertDoctorAcceptsReservationsOn($doctor, $date);
             $dateString = $date->toDateString();
 
             if (DoctorPausedDate::where('doctor_id', $data['doctor_id'])->where('date', $dateString)->exists()) {
@@ -236,10 +252,82 @@ class ReservationService
 
             $availability->update(['is_booked' => true]);
 
-            $this->notificationService->sendReservationConfirmation($user, $reservation);
+            $this->notifyAfterResponse($user, $reservation);
 
             return $reservation;
         });
+    }
+
+    /**
+     * @return list<string> Y-m-d dates from tomorrow with at least one free 15-minute slot
+     */
+    public function datesWithFreeSlots(Doctor $doctor, int $complexId, int $days): array
+    {
+        $first = self::earliestBookableDate();
+        $last = Carbon::parse($first)->addDays($days - 1)->toDateString();
+
+        $schedules = DoctorWeeklySchedule::where('doctor_id', $doctor->id)
+            ->where('complex_id', $complexId)
+            ->where('is_active', true)
+            ->get()
+            ->groupBy('day_of_week');
+
+        $blocked = array_flip(array_merge(
+            $this->statusService->unbookableDateStrings($doctor, $first, $days),
+            DoctorPausedDate::where('doctor_id', $doctor->id)
+                ->whereBetween('date', [$first, $last])
+                ->get()
+                ->map(fn ($paused) => $paused->date->toDateString())
+                ->all(),
+        ));
+
+        $booked = DoctorAvailability::where('doctor_id', $doctor->id)
+            ->where('complex_id', $complexId)
+            ->whereBetween('date', [$first, $last])
+            ->where('is_booked', true)
+            ->get(['date', 'start_time'])
+            ->groupBy(fn ($slot) => Carbon::parse($slot->date)->toDateString())
+            ->map(fn ($slots) => $slots->map(fn ($slot) => Carbon::parse($slot->start_time)->format('H:i'))->flip());
+
+        $dates = [];
+        for ($i = 0; $i < $days; $i++) {
+            $day = Carbon::parse($first)->addDays($i);
+            $date = $day->toDateString();
+            if (isset($blocked[$date])) {
+                continue;
+            }
+
+            foreach ($schedules->get($day->dayOfWeek, []) as $schedule) {
+                $end = Carbon::parse($schedule->end_time);
+                for ($slot = Carbon::parse($schedule->start_time); $slot->lt($end); $slot->addMinutes(15)) {
+                    if (! isset($booked[$date][$slot->format('H:i')])) {
+                        $dates[] = $date;
+                        continue 3;
+                    }
+                }
+            }
+        }
+
+        return $dates;
+    }
+
+    /**
+     * SMS and push are slow third-party calls. Sending them inside the booking
+     * transaction kept row locks and a PHP worker busy until they answered.
+     */
+    protected function notifyAfterResponse(User $user, Reservation $reservation): void
+    {
+        DB::afterCommit(fn () => defer(
+            fn () => rescue(fn () => $this->notificationService->sendReservationConfirmation($user, $reservation))
+        ));
+    }
+
+    protected function assertDoctorAcceptsReservationsOn($doctor, Carbon|string $date): void
+    {
+        $message = $this->statusService->bookingDeniedMessage($doctor, $date);
+        if ($message) {
+            throw new \Exception($message);
+        }
     }
 
     /**

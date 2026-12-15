@@ -25,7 +25,7 @@ use Illuminate\Support\Facades\Route;
 
 // Dashboard auth routes (public)
 Route::prefix('dashboard')->group(function () {
-    Route::post('/auth/login', [AuthController::class, 'login']);
+    Route::post('/auth/login', [AuthController::class, 'login'])->middleware('throttle:login');
     Route::middleware([\App\Http\Middleware\EnsureAdminUser::class])->group(function () {
         Route::get('/auth/user', [AuthController::class, 'user']);
         Route::post('/auth/logout', [AuthController::class, 'logout']);
@@ -34,7 +34,7 @@ Route::prefix('dashboard')->group(function () {
 
 // Doctor portal auth (public login; protected user/logout)
 Route::prefix('dashboard')->group(function () {
-    Route::post('/doctor-auth/login', [DoctorAuthController::class, 'login']);
+    Route::post('/doctor-auth/login', [DoctorAuthController::class, 'login'])->middleware('throttle:login');
     Route::middleware([\App\Http\Middleware\EnsureDoctorUser::class])->group(function () {
         Route::get('/doctor-auth/user', [DoctorAuthController::class, 'user']);
         Route::post('/doctor-auth/logout', [DoctorAuthController::class, 'logout']);
@@ -72,6 +72,7 @@ Route::prefix('dashboard')->middleware($dashboardMiddleware)->group(function () 
         Route::post('doctors/{id}/account', [DoctorManagementController::class, 'storeAccount']);
         Route::post('doctors/{id}/status', [DoctorManagementController::class, 'updateStatus']);
         Route::post('doctors/bulk-status', [DoctorManagementController::class, 'bulkUpdateStatus']);
+        Route::post('doctors/bulk-delete', [DoctorManagementController::class, 'bulkDestroy']);
         Route::post('doctors', [DoctorManagementController::class, 'store']);
         Route::put('doctors/{doctor}', [DoctorManagementController::class, 'update']);
         Route::delete('doctors/{doctor}', [DoctorManagementController::class, 'destroy']);

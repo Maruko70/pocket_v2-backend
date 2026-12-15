@@ -19,7 +19,7 @@ class DashboardPutUpdateTest extends TestCase
             'name' => 'Test Admin',
             'phone' => '0800000' . str_pad((string) (++$phoneSeq), 4, '0', STR_PAD_LEFT),
             'password' => Hash::make('password'),
-            'role' => 'manager',
+            'role' => 'admin',
             'permissions' => ['doctors.view'],
         ], $overrides));
     }

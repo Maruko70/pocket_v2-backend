@@ -57,7 +57,9 @@ class LogActivity
 
             // Get new values for create/update
             if (in_array($method, ['POST', 'PUT', 'PATCH'])) {
-                $newValues = $request->except(['password', '_token']);
+                $newValues = collect($request->input())
+                    ->reject(fn ($value, $key) => $key === '_token' || str_contains(strtolower((string) $key), 'password'))
+                    ->all();
             }
 
             ActivityLog::create([

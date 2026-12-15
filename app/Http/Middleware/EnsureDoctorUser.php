@@ -26,7 +26,7 @@ class EnsureDoctorUser
 
         $accessToken = PersonalAccessToken::findToken($token);
 
-        if (!$accessToken) {
+        if (!$accessToken || $accessToken->expires_at?->isPast()) {
             return response()->json([
                 'message' => 'Invalid token',
             ], 401);

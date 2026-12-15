@@ -222,10 +222,11 @@ class ReservationController extends Controller
 
         $this->reservationService->releaseSlotOrTicket($reservation);
 
-        app(NotificationService::class)->sendReservationStatusUpdate(
-            $reservation->load(['user', 'doctor', 'complex']),
+        $reservation->load(['user', 'doctor', 'complex']);
+        defer(fn () => rescue(fn () => app(NotificationService::class)->sendReservationStatusUpdate(
+            $reservation,
             $previousStatus
-        );
+        )));
 
         return response()->json([
             'message' => 'Reservation cancelled successfully',

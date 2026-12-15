@@ -4,6 +4,9 @@ namespace App\Http\Controllers;
 
 use App\Models\Doctor;
 use App\Services\DoctorRatingService;
+use App\Services\DoctorStatusService;
+use App\Services\ReservationService;
+use App\Support\DoctorCache;
 use App\Support\PublicStorageUrl;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -21,10 +24,10 @@ class DoctorController extends Controller
         $perPage = $request->get('per_page', 15);
         $page = $request->get('page', 1);
 
-        $cacheKey = 'doctors_search_v6_' . md5($query . $perPage . $page);
+        $cacheKey = DoctorCache::key('search_' . md5(json_encode([$query, $perPage, $page])));
         
         $result = Cache::remember($cacheKey, 300, function () use ($query, $perPage, $page) {
-            $doctorsQuery = Doctor::active();
+            $doctorsQuery = Doctor::visible();
             
             if (!empty($query)) {
                 $doctorsQuery->where('name', 'like', "%{$query}%");
@@ -33,6 +36,7 @@ class DoctorController extends Controller
             $doctors = $doctorsQuery->with(['complexes' => function ($q) {
                 $q->where('is_active', true);
             }, 'majors'])
+                ->tap(DoctorRatingService::withRatingTotals(...))
                 ->paginate($perPage, ['*'], 'page', $page);
 
             $ratingService = app(DoctorRatingService::class);
@@ -67,16 +71,17 @@ class DoctorController extends Controller
      */
     public function featured(Request $request)
     {
-        $cacheKey = 'doctors_featured_curated';
+        $cacheKey = DoctorCache::key('featured');
 
         $doctorsList = Cache::remember($cacheKey, 300, function () {
             $ratingService = app(DoctorRatingService::class);
 
-            return Doctor::active()
+            return Doctor::visible()
                 ->featured()
                 ->with(['complexes' => function ($q) {
                     $q->where('is_active', true);
                 }, 'majors'])
+                ->tap(DoctorRatingService::withRatingTotals(...))
                 ->limit(6)
                 ->get()
                 ->map(function ($doctor) use ($ratingService) {
@@ -99,10 +104,10 @@ class DoctorController extends Controller
     public function show(Request $request, $id)
     {
         $complexId = $request->query('complex_id');
-        $cacheKey = $complexId ? "doctor_{$id}_complex_{$complexId}" : 'doctor_' . $id;
+        $cacheKey = DoctorCache::key($complexId ? "doctor_{$id}_complex_{$complexId}" : 'doctor_' . $id);
 
         $doctor = Cache::remember($cacheKey, 3600, function () use ($id, $complexId) {
-            $doctor = Doctor::active()
+            $doctor = Doctor::visible()
                 ->with(['complexes' => function ($q) {
                     $q->where('is_active', true);
                 }, 'majors', 'reviews' => function ($query) {
@@ -172,12 +177,14 @@ class DoctorController extends Controller
             'average_rating' => $averageRating,
             'reviews_count' => $reviewsCount,
             'completed_reservations_count' => $completedReservationsCount,
+            // Explicit booking flag for clients (active only).
+            'can_book' => $doctor->isBookable(),
         ]);
     }
 
     public function complexes($id)
     {
-        $doctor = Doctor::active()
+        $doctor = Doctor::visible()
             ->with(['complexes' => function ($q) {
                 $q->where('is_active', true);
             }])
@@ -201,6 +208,17 @@ class DoctorController extends Controller
             'complex_id' => 'required|exists:complexes,id',
         ]);
 
+        $doctor = Doctor::visible()->findOrFail($id);
+        $statusService = app(DoctorStatusService::class);
+
+        if ($statusService->isIndefinitelyUnbookable($doctor)) {
+            return response()->json([
+                'available_days' => [],
+                'can_book' => false,
+                'message' => $statusService->bookingDeniedMessage($doctor, now('Africa/Khartoum')),
+            ]);
+        }
+
         $complexId = $request->complex_id;
 
         // Get all days of week that have active schedules for this doctor and complex
@@ -213,6 +231,25 @@ class DoctorController extends Controller
 
         return response()->json([
             'available_days' => $availableDays, // Array of day numbers: [0, 1, 2, ...] where 0=Sunday, 6=Saturday
+            'can_book' => true,
+        ]);
+    }
+
+    /**
+     * Every date in the next $days with at least one free slot, in one request.
+     * The app used to ask for each day separately (60 parallel requests).
+     */
+    public function availableDates(Request $request, $id, ReservationService $reservations)
+    {
+        $request->validate([
+            'complex_id' => 'required|exists:complexes,id',
+            'days' => 'nullable|integer|min:1|max:90',
+        ]);
+
+        $doctor = Doctor::visible()->findOrFail($id);
+
+        return response()->json([
+            'dates' => $reservations->datesWithFreeSlots($doctor, (int) $request->complex_id, $request->integer('days', 60)),
         ]);
     }
 
@@ -223,13 +260,25 @@ class DoctorController extends Controller
             'date' => 'required|date',
         ]);
 
-        $doctor = Doctor::active()
+        $doctor = Doctor::visible()
             ->with(['complexes' => function ($q) {
                 $q->where('is_active', true);
             }, 'majors'])
             ->findOrFail($id);
-        $complexId = $request->complex_id;
+
         $date = \Carbon\Carbon::parse($request->date, 'Africa/Khartoum');
+        $statusService = app(DoctorStatusService::class);
+        $denied = ReservationService::bookingDateDeniedMessage($date)
+            ?? $statusService->bookingDeniedMessage($doctor, $date);
+        if ($denied) {
+            return response()->json([
+                'availabilities' => [],
+                'can_book' => false,
+                'message' => $denied,
+            ]);
+        }
+
+        $complexId = $request->complex_id;
         $dayOfWeek = $date->dayOfWeek; // 0 = Sunday, 6 = Saturday
 
         // Get weekly schedule for this day
@@ -286,6 +335,7 @@ class DoctorController extends Controller
 
         return response()->json([
             'availabilities' => $timeSlots,
+            'can_book' => true,
         ]);
     }
 
@@ -300,7 +350,19 @@ class DoctorController extends Controller
             'date' => 'required|date',
         ]);
 
-        $doctor = Doctor::active()->findOrFail($id);
+        $doctor = Doctor::visible()->findOrFail($id);
+        $date = \Carbon\Carbon::parse($request->date, 'Africa/Khartoum')->toDateString();
+        $statusService = app(DoctorStatusService::class);
+
+        $denied = ReservationService::bookingDateDeniedMessage($date)
+            ?? $statusService->bookingDeniedMessage($doctor, $date);
+        if ($denied) {
+            return response()->json([
+                'tickets' => [],
+                'can_book' => false,
+                'message' => $denied,
+            ]);
+        }
         $complexId = $request->complex_id;
         $complex = \App\Models\Complex::where('id', $complexId)->where('is_active', true)->first();
         if (!$complex || $complex->booking_method !== 'tickets') {
@@ -320,7 +382,6 @@ class DoctorController extends Controller
             ]);
         }
 
-        $date = \Carbon\Carbon::parse($request->date, 'Africa/Khartoum')->toDateString();
         $usedTickets = \App\Models\Reservation::where('doctor_id', $id)
             ->where('complex_id', $complexId)
             ->where('date', $date)
@@ -341,6 +402,7 @@ class DoctorController extends Controller
 
         return response()->json([
             'tickets' => $tickets,
+            'can_book' => true,
         ]);
     }
 }

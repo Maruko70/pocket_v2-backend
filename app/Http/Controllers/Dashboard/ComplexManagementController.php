@@ -7,7 +7,7 @@ use App\Models\Complex;
 use App\Models\ComplexChip;
 use App\Models\DoctorComplexMajor;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
+use App\Support\DoctorCache;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 
@@ -220,8 +220,7 @@ class ComplexManagementController extends Controller
             );
         }
 
-        Cache::forget("doctor_{$doctorId}_complex_{$complexId}");
-        Cache::forget("doctor_{$doctorId}");
+        DoctorCache::flush();
 
         return $this->getDoctorSpecialties($complexId, $doctorId);
     }
