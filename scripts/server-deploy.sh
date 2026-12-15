@@ -57,11 +57,11 @@ sync_api() {
     rsync -rlc "$@" "$from/artisan" "$from/composer.json" "$from/composer.lock" "$to/"
 }
 
+# No route:cache: majors.index and others are route names used twice, which it refuses.
 refresh_api() (
   cd "$API" || exit 1
   rm -f bootstrap/cache/{packages,services,config,routes-v7}.php
-  "$PHP" artisan package:discover -q && "$PHP" artisan config:cache -q &&
-    "$PHP" artisan route:cache -q && "$PHP" artisan queue:restart -q
+  "$PHP" artisan package:discover -q && "$PHP" artisan queue:restart -q
 )
 
 # Only a real 500 counts as broken: the shared server sometimes stalls on its own.
@@ -101,7 +101,7 @@ deploy_api() {
   mkdir -p "${API_DIRS[@]/#/$BASE/previous-api/}" "$BASE/previous-api"/{public,bootstrap}
   sync_api "$API" "$BASE/previous-api" || { log "Copy of the old version failed, nothing changed"; return 1; }
 
-  if ! sync_api "$src" "$API" || ! refresh_api || api_broken; then
+  if ! sync_api "$src" "$API" || ! refresh_api || ! (cd "$API" && "$PHP" artisan config:cache -q) || api_broken; then
     echo "$sha" > "$BASE/state/api-failed"
     restore_api
     return 1
