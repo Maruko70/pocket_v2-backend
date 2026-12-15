@@ -1,46 +1,39 @@
 # Automatic deployment
 
-A push to `main` tests (API) or builds (dashboard) the project and uploads it over SSH.
-Do these steps once, in **both** repositories (`pocket_v2-backend`, `pocket_v2-dashboard`).
+1. A push to `main` tests (API) or builds (dashboard) the project on GitHub.
+2. If that passes, GitHub publishes the finished build to the repository's `production` branch.
+   Never edit that branch by hand; every build replaces it.
+3. The server checks both `production` branches by cron and installs what is new, API first.
 
-## 1. Hosting
+The server fetches because the hosting firewall blocks connections from GitHub.
 
-Add the **public** key of `pocket_hosting_actions` under *SSH Keys* in the hosting panel and authorize it.
+## On the server: `~/pocket-deploy`
 
-## 2. GitHub → Settings → Secrets and variables → Actions
-
-**Secrets**
-
-| Name | Value |
+| Path | Purpose |
 |---|---|
-| `SSH_HOST` | `pocket.sd` |
-| `SSH_USER` | the hosting account name |
-| `SSH_PORT` | only if it is not 22 |
-| `SSH_PRIVATE_KEY` | the whole `pocket_hosting_actions` private key file |
-| `SSH_KNOWN_HOSTS` | output of `ssh-keyscan pocket.sd` |
+| `deploy.sh` | copy of `scripts/server-deploy.sh`; copy it again after changing it |
+| `enabled` | automatic installs run only while this file exists |
+| `config` | optional settings, for example `RUN_MIGRATIONS=true` |
+| `keys/` | one read-only GitHub deploy key per repository |
+| `deploy.log` | what was installed and when |
 
-**Variables**
+Cron jobs in the hosting panel:
 
-| Name | API repository | Dashboard repository |
-|---|---|---|
-| `DEPLOY_PATH` | the folder that contains `artisan` | the `public_html` folder |
-| `DEPLOY_ENABLED` | `true` when ready | `true` when ready |
-| `PHP_VERSION` | PHP version of the server, default `8.3`, what the server runs | – |
-| `SERVER_PHP_BIN` | full path if `php` on the server is another version | – |
-| `RUN_MIGRATIONS` | `true` to migrate on every deploy | – |
+```
+*/5 * * * *  /bin/bash $HOME/pocket-deploy/deploy.sh >> $HOME/pocket-deploy/deploy.log 2>&1
+* * * * *    cd $HOME/domains/pocket.sd/public_html/api && /usr/local/php83/bin/php artisan schedule:run >> /dev/null 2>&1
+```
 
-## 3. First run
+The second one ends doctor suspensions.
 
-Actions → *Deploy* → *Run workflow* with **dry run** ticked lists the changes without making them.
-When the list looks right, set `DEPLOY_ENABLED` to `true`.
+By hand: `deploy.sh --dry-run` lists the changes, `deploy.sh --now` installs them.
+To stop automatic installs: `rm ~/pocket-deploy/enabled`.
 
-## What a deploy leaves alone
+## What a deploy does
 
-`.env`, `storage/` (uploads, logs), `.htaccess` files and anything on the server that is not in the repository.
-Each API deploy first saves the old code to `~/deploy-backups` (last five). Database migrations only run
-when `RUN_MIGRATIONS` is `true`; back up the database before turning it on.
+- Leaves `.env`, `storage/`, uploads and `.htaccess` files alone.
+- Saves the old version to `~/deploy-backups` (last five API, last three dashboard).
+- Puts the previous API version back if the API answers with error 500, and does not try that build again.
+- Runs database migrations only with `RUN_MIGRATIONS=true`; back up the database first.
 
-## Server settings that must exist
-
-- Cron, every minute: `cd <DEPLOY_PATH> && php artisan schedule:run >> /dev/null 2>&1` (ends doctor suspensions).
-- `.env`: `APP_ENV=production`, `APP_DEBUG=false`, `LOG_LEVEL=warning`, `LOG_STACK=daily`.
+`PHP_VERSION` is an optional repository variable for the PHP version used on GitHub (default `8.3`, like the server).
